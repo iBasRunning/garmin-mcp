@@ -73,3 +73,19 @@ export async function garminGet(env: Env, path: string, query: Query = {}): Prom
   const text = await res.text();
   return text ? JSON.parse(text) : null;
 }
+
+/** GET a Personal API path and return the raw bytes (used for the original activity file). */
+export async function garminGetBytes(env: Env, path: string): Promise<Uint8Array> {
+  const url = new URL(BASE_URL + path);
+  let token = await bearerToken(env);
+  let res = await fetch(url, { headers: { Accept: "*/*", Authorization: `Bearer ${token}` } });
+  if (res.status === 401) {
+    token = await bearerToken(env, true);
+    res = await fetch(url, { headers: { Accept: "*/*", Authorization: `Bearer ${token}` } });
+  }
+  if (!res.ok) {
+    const body = (await res.text()).slice(0, 300);
+    throw new GarminError(res.status, `Garmin API ${res.status} for ${url.pathname}: ${body}`);
+  }
+  return new Uint8Array(await res.arrayBuffer());
+}
