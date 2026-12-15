@@ -136,6 +136,9 @@ function buildServer(env: Env): McpServer {
   tool("get_activity_workouts", "Sets and reps logged for a strength workout activity.", { activityId: z.union([z.number().int(), z.string().regex(/^\d+$/)]) },
     (a) => [`/activity-service/activity/${a.activityId}/workouts`]);
 
+  tool("get_activity_splits", "Per-lap splits for one activity (auto km laps): distance, time, pace, HR, power, cadence, elevation, temperature.", { activityId: z.union([z.number().int(), z.string().regex(/^\d+$/)]) },
+    (a) => [`/activity-service/activity/${a.activityId}/splits`]);
+
   tool("list_activity_types", "Activity type keys and their parents, for filtering search_activities.", {},
     () => ["/activity-service/activity/activityTypes/simple"]);
 
