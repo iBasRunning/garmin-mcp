@@ -3,7 +3,8 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { z } from "zod";
 import type { Env, Props } from "./env";
 import { allowedLogin } from "./env";
-import { garminGet, GarminError, type Query } from "./garmin";
+import { garminGet, garminGetBytes, GarminError, type Query } from "./garmin";
+import { extractFit, runSplits } from "./fit";
 import { chunkRange, daySpan, MAX_CHUNK_DAYS, MAX_RANGE_DAYS, mergeChunks } from "./ranges";
 
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD");
@@ -136,8 +137,23 @@ function buildServer(env: Env): McpServer {
   tool("get_activity_workouts", "Sets and reps logged for a strength workout activity.", { activityId: z.union([z.number().int(), z.string().regex(/^\d+$/)]) },
     (a) => [`/activity-service/activity/${a.activityId}/workouts`]);
 
-  tool("get_activity_splits", "Per-lap splits for one activity (auto km laps): distance, time, pace, HR, power, cadence, elevation, temperature.", { activityId: z.union([z.number().int(), z.string().regex(/^\d+$/)]) },
-    (a) => [`/activity-service/activity/${a.activityId}/splits`]);
+    server.registerTool(
+    "get_activity_splits",
+    {
+      description: "Per-km splits and watch laps for one activity, decoded from its original .FIT file: distance, time, pace (s/km), HR, power, cadence, ascent, temperature.",
+      inputSchema: { activityId: z.union([z.number().int(), z.string().regex(/^\d+$/)]) },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (async (a: any) => {
+      try {
+        const file = await garminGetBytes(env, `/download-service/files/activity/${a.activityId}`);
+        return result({ activityId: String(a.activityId), ...runSplits(await extractFit(file)) });
+      } catch (err) {
+        return failure(err);
+      }
+    }) as never,
+  );
 
   tool("list_activity_types", "Activity type keys and their parents, for filtering search_activities.", {},
     () => ["/activity-service/activity/activityTypes/simple"]);
