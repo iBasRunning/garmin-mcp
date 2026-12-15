@@ -1,0 +1,207 @@
+// Minimal, dependency-free reader for Garmin's original activity download (a ZIP holding one .FIT file).
+// Decodes only what running splits need: lap (19) and record (20) messages.
+
+const FIT_EPOCH_MS = Date.UTC(1989, 11, 31, 0, 0, 0);
+
+export class FitError extends Error {}
+
+/** Returns the .FIT bytes: unzips Garmin's download, or passes through a bare .FIT file. */
+export async function extractFit(bytes: Uint8Array): Promise<Uint8Array> {
+  if (bytes.length > 12 && String.fromCharCode(...bytes.subarray(8, 12)) === ".FIT") return bytes;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes.length < 22 || dv.getUint32(0, true) !== 0x04034b50) throw new FitError("Download is neither a ZIP nor a FIT file");
+
+  // Find the end-of-central-directory record, then walk the central directory for the .fit entry.
+  let eocd = -1;
+  for (let i = bytes.length - 22; i >= Math.max(0, bytes.length - 65557); i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new FitError("ZIP directory not found");
+  const entries = dv.getUint16(eocd + 10, true);
+  let p = dv.getUint32(eocd + 16, true);
+  for (let n = 0; n < entries; n++) {
+    if (dv.getUint32(p, true) !== 0x02014b50) break;
+    const method = dv.getUint16(p + 10, true);
+    const compSize = dv.getUint32(p + 20, true);
+    const nameLen = dv.getUint16(p + 28, true);
+    const extraLen = dv.getUint16(p + 30, true);
+    const commentLen = dv.getUint16(p + 32, true);
+    const local = dv.getUint32(p + 42, true);
+    const name = new TextDecoder().decode(bytes.subarray(p + 46, p + 46 + nameLen));
+    p += 46 + nameLen + extraLen + commentLen;
+    if (!/\.fit$/i.test(name)) continue;
+    const start = local + 30 + dv.getUint16(local + 26, true) + dv.getUint16(local + 28, true);
+    const data = bytes.subarray(start, start + compSize);
+    if (method === 0) return data;
+    if (method !== 8) throw new FitError(`Unsupported ZIP compression ${method}`);
+    const stream = new Blob([data]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  }
+  throw new FitError("No .FIT file in the download");
+}
+
+type Msg = Record<number, number>;
+interface Def { global: number; little: boolean; fields: [number, number, number][]; devSize: number }
+
+const SIZE: Record<number, number> = { 0x00: 1, 0x01: 1, 0x02: 1, 0x0a: 1, 0x0d: 1, 0x83: 2, 0x84: 2, 0x8b: 2, 0x85: 4, 0x86: 4, 0x8c: 4, 0x88: 4, 0x89: 8 };
+
+function readValue(dv: DataView, off: number, base: number, little: boolean): number | null {
+  switch (base) {
+    case 0x00: case 0x02: case 0x0d: { const v = dv.getUint8(off); return v === 0xff ? null : v; }
+    case 0x0a: { const v = dv.getUint8(off); return v === 0 ? null : v; }
+    case 0x01: { const v = dv.getInt8(off); return v === 0x7f ? null : v; }
+    case 0x84: { const v = dv.getUint16(off, little); return v === 0xffff ? null : v; }
+    case 0x8b: { const v = dv.getUint16(off, little); return v === 0 ? null : v; }
+    case 0x83: { const v = dv.getInt16(off, little); return v === 0x7fff ? null : v; }
+    case 0x86: { const v = dv.getUint32(off, little); return v === 0xffffffff ? null : v; }
+    case 0x8c: { const v = dv.getUint32(off, little); return v === 0 ? null : v; }
+    case 0x85: { const v = dv.getInt32(off, little); return v === 0x7fffffff ? null : v; }
+    case 0x88: { const v = dv.getFloat32(off, little); return Number.isFinite(v) ? v : null; }
+    case 0x89: { const v = dv.getFloat64(off, little); return Number.isFinite(v) ? v : null; }
+    default: return null;
+  }
+}
+
+/** Decodes lap and record messages from a .FIT file. */
+export function decodeFit(fit: Uint8Array): { laps: Msg[]; records: Msg[] } {
+  const dv = new DataView(fit.buffer, fit.byteOffset, fit.byteLength);
+  const headerSize = dv.getUint8(0);
+  const end = Math.min(fit.length, headerSize + dv.getUint32(4, true));
+  const defs = new Map<number, Def>();
+  const laps: Msg[] = [], records: Msg[] = [];
+  let lastTs = 0;
+  let p = headerSize;
+  while (p < end) {
+    const h = dv.getUint8(p++);
+    if (h & 0x80) {
+      // Compressed-timestamp data message.
+      const def = defs.get((h >> 5) & 0x3);
+      if (!def) throw new FitError("Missing definition");
+      const off = h & 0x1f;
+      let ts = (lastTs & ~0x1f) + off;
+      if (off < (lastTs & 0x1f)) ts += 0x20;
+      lastTs = ts;
+      p = readData(dv, p, def, laps, records, ts).p;
+      continue;
+    }
+    const local = h & 0x0f;
+    if (h & 0x40) {
+      const little = dv.getUint8(p + 1) === 0;
+      const global = dv.getUint16(p + 2, little);
+      const n = dv.getUint8(p + 4);
+      p += 5;
+      const fields: [number, number, number][] = [];
+      for (let i = 0; i < n; i++, p += 3) fields.push([dv.getUint8(p), dv.getUint8(p + 1), dv.getUint8(p + 2)]);
+      let devSize = 0;
+      if (h & 0x20) {
+        const nd = dv.getUint8(p++);
+        for (let i = 0; i < nd; i++, p += 3) devSize += dv.getUint8(p + 1);
+      }
+      defs.set(local, { global, little, fields, devSize });
+    } else {
+      const def = defs.get(local);
+      if (!def) throw new FitError("Missing definition");
+      const r = readData(dv, p, def, laps, records, null);
+      p = r.p;
+      if (r.ts != null) lastTs = r.ts;
+    }
+  }
+  return { laps, records };
+}
+
+function readData(dv: DataView, p: number, def: Def, laps: Msg[], records: Msg[], ts: number | null): { p: number; ts: number | null } {
+  const keep = def.global === 19 || def.global === 20;
+  const m: Msg = {};
+  let own: number | null = null;
+  for (const [num, size, base] of def.fields) {
+    const b = base & 0x9f;
+    const s = SIZE[b];
+    if (num === 253 && size === 4) own = readValue(dv, p, 0x86, def.little);
+    if (keep && s && size >= s) { const v = readValue(dv, p, b, def.little); if (v != null) m[num] = v; }
+    p += size;
+  }
+  p += def.devSize;
+  if (keep) {
+    if (ts != null && m[253] == null) m[253] = ts;
+    (def.global === 19 ? laps : records).push(m);
+  }
+  return { p, ts: own };
+}
+
+const r1 = (x: number) => Math.round(x * 10) / 10;
+const r2 = (x: number) => Math.round(x * 100) / 100;
+const altOf = (m: Msg) => (m[78] != null ? m[78] / 5 - 500 : m[2] != null ? m[2] / 5 - 500 : null);
+
+/** Laps as recorded by the watch, plus per-km splits computed from every record. */
+export function runSplits(fit: Uint8Array) {
+  const { laps, records } = decodeFit(fit);
+
+  const lapOut = laps.map((l, i) => {
+    const dist = (l[9] ?? 0) / 100, t = (l[8] ?? l[7] ?? 0) / 1000;
+    const sp = l[110] ?? l[13];
+    return {
+      lap: i + 1,
+      km: r2(dist / 1000),
+      timeS: Math.round(t),
+      paceS: dist > 0 ? Math.round(t / (dist / 1000)) : sp ? Math.round(1e6 / sp) : null,
+      hr: l[15] ?? null, maxHr: l[16] ?? null,
+      power: l[19] ?? null,
+      cadence: l[17] != null ? l[17] * 2 : null,
+      ascent: l[21] ?? null,
+      temp: l[50] ?? null,
+      start: l[2] != null ? new Date(FIT_EPOCH_MS + l[2] * 1000).toISOString() : null,
+    };
+  });
+
+  // Per-km splits from records, time-weighted. Gaps over 30 s count as pauses.
+  const recs = records.filter((r) => r[253] != null && r[5] != null).sort((a, b) => a[253] - b[253]);
+  const km: Record<string, number | string | null>[] = [];
+  let seg = { t: 0, d0: recs.length ? recs[0][5] / 100 : 0, hr: [0, 0], pw: [0, 0], cad: [0, 0], tmp: [0, 0], up: 0 };
+  let next = 1000;
+  const add = (acc: number[], v: number | undefined, w: number) => { if (v != null) { acc[0] += v * w; acc[1] += w; } };
+  const avg = (acc: number[]) => (acc[1] ? acc[0] / acc[1] : null);
+  const close = (dEnd: number, label: string) => {
+    const d = dEnd - seg.d0;
+    if (d < 50 || seg.t <= 0) return;
+    const hr = avg(seg.hr), pw = avg(seg.pw), cad = avg(seg.cad), tmp = avg(seg.tmp);
+    km.push({
+      km: label, distKm: r2(d / 1000), timeS: Math.round(seg.t), paceS: Math.round(seg.t / (d / 1000)),
+      hr: hr != null ? Math.round(hr) : null, power: pw != null ? Math.round(pw) : null,
+      cadence: cad != null ? Math.round(cad * 2) : null, temp: tmp != null ? r1(tmp) : null, ascent: Math.round(seg.up),
+    });
+  };
+  for (let i = 1; i < recs.length; i++) {
+    const a = recs[i - 1], b = recs[i];
+    const dt = b[253] - a[253];
+    if (dt <= 0) continue;
+    const moving = dt <= 30;
+    const da = a[5] / 100, db = b[5] / 100;
+    const altA = altOf(a), altB = altOf(b);
+    let tA = 0;
+    // A record pair may cross one or more km marks: split its time at each crossing.
+    while (db >= next && next > da) {
+      const f = (next - da) / (db - da);
+      const w = moving ? dt * f - tA : 0;
+      seg.t += w; add(seg.hr, b[3], w); add(seg.pw, b[7], w); add(seg.cad, b[4], w); add(seg.tmp, b[13], w);
+      tA += w;
+      close(next, String(next / 1000));
+      seg = { t: 0, d0: next, hr: [0, 0], pw: [0, 0], cad: [0, 0], tmp: [0, 0], up: 0 };
+      next += 1000;
+    }
+    const w = moving ? dt - tA : 0;
+    seg.t += w; add(seg.hr, b[3], w); add(seg.pw, b[7], w); add(seg.cad, b[4], w); add(seg.tmp, b[13], w);
+    if (altA != null && altB != null && altB > altA) seg.up += altB - altA;
+  }
+  if (recs.length) {
+    const last = recs[recs.length - 1][5] / 100;
+    close(last, r2(last / 1000).toString());
+  }
+
+  const temps = recs.map((r) => r[13]).filter((v): v is number => v != null);
+  return {
+    laps: lapOut,
+    kmSplits: km,
+    temperature: temps.length ? { min: Math.min(...temps), max: Math.max(...temps), avg: r1(temps.reduce((x, y) => x + y, 0) / temps.length) } : null,
+    note: "paceS is seconds per km. kmSplits come from every record (km marks by distance); laps are the watch's own laps.",
+  };
+}
