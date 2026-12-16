@@ -133,7 +133,7 @@ const r2 = (x: number) => Math.round(x * 100) / 100;
 const altOf = (m: Msg) => (m[78] != null ? m[78] / 5 - 500 : m[2] != null ? m[2] / 5 - 500 : null);
 
 /** Laps as recorded by the watch, plus per-km splits computed from every record. */
-export function runSplits(fit: Uint8Array) {
+export function runSplits(fit: Uint8Array, opts: { timeline?: boolean; step?: number } = {}) {
   const { laps, records } = decodeFit(fit);
 
   const lapOut = laps.map((l, i) => {
@@ -198,10 +198,40 @@ export function runSplits(fit: Uint8Array) {
   }
 
   const temps = recs.map((r) => r[13]).filter((v): v is number => v != null);
+  const timeline = opts.timeline ? buildTimeline(recs, opts.step ?? 10) : undefined;
   return {
+    ...(timeline ? { timeline } : {}),
     laps: lapOut,
     kmSplits: km,
     temperature: temps.length ? { min: Math.min(...temps), max: Math.max(...temps), avg: r1(temps.reduce((x, y) => x + y, 0) / temps.length) } : null,
-    note: "paceS is seconds per km. kmSplits come from every record (km marks by distance); laps are the watch's own laps.",
+    note: "paceS is seconds per km. kmSplits come from every record (km marks by distance); laps are the watch's own laps. timeline rows are [km, tInKm s, paceS, hr, power, cadence spm, temp], one per step seconds of moving time.",
   };
+}
+
+/** Moving-time samples every `step` seconds, tagged with the km they fall in and time since that km began. */
+function buildTimeline(recs: Msg[], step: number): (number | null)[][] {
+  const out: (number | null)[][] = [];
+  let bin = { t: 0, d: 0, hr: [0, 0], pw: [0, 0], cad: [0, 0], tmp: [0, 0] };
+  let kmIdx = 1, kmStart = 0, tMoving = 0;
+  const add = (acc: number[], v: number | undefined, w: number) => { if (v != null) { acc[0] += v * w; acc[1] += w; } };
+  const avg = (acc: number[]) => (acc[1] ? Math.round(acc[0] / acc[1]) : null);
+  const flush = () => {
+    if (bin.t <= 0) return;
+    out.push([kmIdx, Math.round(tMoving - kmStart), bin.d > 0 ? Math.round(bin.t / (bin.d / 1000)) : null,
+      avg(bin.hr), avg(bin.pw), bin.cad[1] ? Math.round((bin.cad[0] / bin.cad[1]) * 2) : null, avg(bin.tmp)]);
+    bin = { t: 0, d: 0, hr: [0, 0], pw: [0, 0], cad: [0, 0], tmp: [0, 0] };
+  };
+  for (let i = 1; i < recs.length; i++) {
+    const a = recs[i - 1], b = recs[i];
+    const dt = b[253] - a[253];
+    if (dt <= 0 || dt > 30) continue;
+    const dd = Math.max(0, (b[5] - a[5]) / 100);
+    const k = Math.floor((b[5] / 100) / 1000) + 1;
+    if (k !== kmIdx) { flush(); kmIdx = k; kmStart = tMoving; }
+    bin.t += dt; bin.d += dd; tMoving += dt;
+    add(bin.hr, b[3], dt); add(bin.pw, b[7], dt); add(bin.cad, b[4], dt); add(bin.tmp, b[13], dt);
+    if (bin.t >= step) flush();
+  }
+  flush();
+  return out;
 }

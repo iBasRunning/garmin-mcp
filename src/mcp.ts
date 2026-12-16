@@ -140,15 +140,19 @@ function buildServer(env: Env): McpServer {
     server.registerTool(
     "get_activity_splits",
     {
-      description: "Per-km splits and watch laps for one activity, decoded from its original .FIT file: distance, time, pace (s/km), HR, power, cadence, ascent, temperature.",
-      inputSchema: { activityId: z.union([z.number().int(), z.string().regex(/^\d+$/)]) },
+      description: "Per-km splits and watch laps for one activity, decoded from its original .FIT file: distance, time, pace (s/km), HR, power, cadence, ascent, temperature. Set timeline=true for samples inside each km.",
+      inputSchema: {
+        activityId: z.union([z.number().int(), z.string().regex(/^\d+$/)]),
+        timeline: z.boolean().default(false).describe("Also return samples every `step` seconds of moving time, tagged by km, for charts inside each km"),
+        step: z.number().int().min(5).max(60).default(10).describe("Timeline sample length in seconds"),
+      },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (async (a: any) => {
       try {
         const file = await garminGetBytes(env, `/download-service/files/activity/${a.activityId}`);
-        return result({ activityId: String(a.activityId), ...runSplits(await extractFit(file)) });
+        return result({ activityId: String(a.activityId), ...runSplits(await extractFit(file), { timeline: a.timeline, step: a.step }) });
       } catch (err) {
         return failure(err);
       }
