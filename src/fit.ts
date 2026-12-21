@@ -133,8 +133,8 @@ const r2 = (x: number) => Math.round(x * 100) / 100;
 const altOf = (m: Msg) => (m[78] != null ? m[78] / 5 - 500 : m[2] != null ? m[2] / 5 - 500 : null);
 
 /** Laps as recorded by the watch, plus per-km splits computed from every record. */
-// Garmin stamina in record messages (undocumented): 137 = stamina available now (%), 138 = potential stamina (%).
-const ST_NOW = 137, ST_POT = 138;
+// Garmin stamina in record messages (undocumented, verified against activity summaries): 138 = available stamina (%), 137 = potential stamina (%).
+const ST_NOW = 138, ST_POT = 137;
 
 /** Per-field stats over record messages, to verify undocumented fields such as stamina. */
 function probeRecords(recs: Msg[]) {
