@@ -133,7 +133,21 @@ const r2 = (x: number) => Math.round(x * 100) / 100;
 const altOf = (m: Msg) => (m[78] != null ? m[78] / 5 - 500 : m[2] != null ? m[2] / 5 - 500 : null);
 
 /** Laps as recorded by the watch, plus per-km splits computed from every record. */
-export function runSplits(fit: Uint8Array, opts: { timeline?: boolean; step?: number } = {}) {
+// Garmin stamina in record messages (undocumented): 137 = stamina available now (%), 138 = potential stamina (%).
+const ST_NOW = 137, ST_POT = 138;
+
+/** Per-field stats over record messages, to verify undocumented fields such as stamina. */
+function probeRecords(recs: Msg[]) {
+  const st: Record<number, { n: number; first: number; last: number; min: number; max: number }> = {};
+  for (const r of recs) for (const k in r) {
+    const v = r[+k]; const f = st[+k];
+    if (!f) st[+k] = { n: 1, first: v, last: v, min: v, max: v };
+    else { f.n++; f.last = v; if (v < f.min) f.min = v; if (v > f.max) f.max = v; }
+  }
+  return st;
+}
+
+export function runSplits(fit: Uint8Array, opts: { timeline?: boolean; step?: number; probe?: boolean } = {}) {
   const { laps, records } = decodeFit(fit);
 
   const lapOut = laps.map((l, i) => {
@@ -156,7 +170,7 @@ export function runSplits(fit: Uint8Array, opts: { timeline?: boolean; step?: nu
   // Per-km splits from records, time-weighted. Gaps over 30 s count as pauses.
   const recs = records.filter((r) => r[253] != null && r[5] != null).sort((a, b) => a[253] - b[253]);
   const km: Record<string, number | string | null>[] = [];
-  let seg = { t: 0, d0: recs.length ? recs[0][5] / 100 : 0, hr: [0, 0], pw: [0, 0], cad: [0, 0], tmp: [0, 0], up: 0 };
+  let seg = { t: 0, d0: recs.length ? recs[0][5] / 100 : 0, hr: [0, 0], pw: [0, 0], cad: [0, 0], tmp: [0, 0], up: 0, st0: null as number | null, st1: null as number | null, pot1: null as number | null };
   let next = 1000;
   const add = (acc: number[], v: number | undefined, w: number) => { if (v != null) { acc[0] += v * w; acc[1] += w; } };
   const avg = (acc: number[]) => (acc[1] ? acc[0] / acc[1] : null);
@@ -168,6 +182,7 @@ export function runSplits(fit: Uint8Array, opts: { timeline?: boolean; step?: nu
       km: label, distKm: r2(d / 1000), timeS: Math.round(seg.t), paceS: Math.round(seg.t / (d / 1000)),
       hr: hr != null ? Math.round(hr) : null, power: pw != null ? Math.round(pw) : null,
       cadence: cad != null ? Math.round(cad * 2) : null, temp: tmp != null ? r1(tmp) : null, ascent: Math.round(seg.up),
+      staminaStart: seg.st0, staminaEnd: seg.st1, potentialEnd: seg.pot1,
     });
   };
   for (let i = 1; i < recs.length; i++) {
@@ -184,11 +199,15 @@ export function runSplits(fit: Uint8Array, opts: { timeline?: boolean; step?: nu
       const w = moving ? dt * f - tA : 0;
       seg.t += w; add(seg.hr, b[3], w); add(seg.pw, b[7], w); add(seg.cad, b[4], w); add(seg.tmp, b[13], w);
       tA += w;
+      if (b[ST_NOW] != null) { if (seg.st0 == null) seg.st0 = a[ST_NOW] ?? b[ST_NOW]; seg.st1 = b[ST_NOW]; }
+      if (b[ST_POT] != null) seg.pot1 = b[ST_POT];
       close(next, String(next / 1000));
-      seg = { t: 0, d0: next, hr: [0, 0], pw: [0, 0], cad: [0, 0], tmp: [0, 0], up: 0 };
+      seg = { t: 0, d0: next, hr: [0, 0], pw: [0, 0], cad: [0, 0], tmp: [0, 0], up: 0, st0: b[ST_NOW] ?? null, st1: null, pot1: null };
       next += 1000;
     }
     const w = moving ? dt - tA : 0;
+    if (b[ST_NOW] != null) { if (seg.st0 == null) seg.st0 = a[ST_NOW] ?? b[ST_NOW]; seg.st1 = b[ST_NOW]; }
+    if (b[ST_POT] != null) seg.pot1 = b[ST_POT];
     seg.t += w; add(seg.hr, b[3], w); add(seg.pw, b[7], w); add(seg.cad, b[4], w); add(seg.tmp, b[13], w);
     if (altA != null && altB != null && altB > altA) seg.up += altB - altA;
   }
@@ -199,27 +218,31 @@ export function runSplits(fit: Uint8Array, opts: { timeline?: boolean; step?: nu
 
   const temps = recs.map((r) => r[13]).filter((v): v is number => v != null);
   const timeline = opts.timeline ? buildTimeline(recs, opts.step ?? 10) : undefined;
+  const sNow = recs.map((r) => r[ST_NOW]).filter((v): v is number => v != null);
+  const sPot = recs.map((r) => r[ST_POT]).filter((v): v is number => v != null);
   return {
     ...(timeline ? { timeline } : {}),
+    ...(opts.probe ? { probe: probeRecords(recs) } : {}),
+    stamina: sNow.length ? { start: sNow[0], end: sNow[sNow.length - 1], min: Math.min(...sNow), potentialEnd: sPot.length ? sPot[sPot.length - 1] : null } : null,
     laps: lapOut,
     kmSplits: km,
     temperature: temps.length ? { min: Math.min(...temps), max: Math.max(...temps), avg: r1(temps.reduce((x, y) => x + y, 0) / temps.length) } : null,
-    note: "paceS is seconds per km. kmSplits come from every record (km marks by distance); laps are the watch's own laps. timeline rows are [km, tInKm s, paceS, hr, power, cadence spm, temp], one per step seconds of moving time.",
+    note: "paceS is seconds per km. kmSplits come from every record (km marks by distance); laps are the watch's own laps. timeline rows are [km, tInKm s, paceS, hr, power, cadence spm, temp, stamina %], one per step seconds of moving time. staminaStart/End are Garmin stamina (%) at the start/end of each km.",
   };
 }
 
 /** Moving-time samples every `step` seconds, tagged with the km they fall in and time since that km began. */
 function buildTimeline(recs: Msg[], step: number): (number | null)[][] {
   const out: (number | null)[][] = [];
-  let bin = { t: 0, d: 0, hr: [0, 0], pw: [0, 0], cad: [0, 0], tmp: [0, 0] };
+  let bin = { t: 0, d: 0, hr: [0, 0], pw: [0, 0], cad: [0, 0], tmp: [0, 0], st: null as number | null };
   let kmIdx = 1, kmStart = 0, tMoving = 0;
   const add = (acc: number[], v: number | undefined, w: number) => { if (v != null) { acc[0] += v * w; acc[1] += w; } };
   const avg = (acc: number[]) => (acc[1] ? Math.round(acc[0] / acc[1]) : null);
   const flush = () => {
     if (bin.t <= 0) return;
     out.push([kmIdx, Math.round(tMoving - kmStart), bin.d > 0 ? Math.round(bin.t / (bin.d / 1000)) : null,
-      avg(bin.hr), avg(bin.pw), bin.cad[1] ? Math.round((bin.cad[0] / bin.cad[1]) * 2) : null, avg(bin.tmp)]);
-    bin = { t: 0, d: 0, hr: [0, 0], pw: [0, 0], cad: [0, 0], tmp: [0, 0] };
+      avg(bin.hr), avg(bin.pw), bin.cad[1] ? Math.round((bin.cad[0] / bin.cad[1]) * 2) : null, avg(bin.tmp), bin.st]);
+    bin = { t: 0, d: 0, hr: [0, 0], pw: [0, 0], cad: [0, 0], tmp: [0, 0], st: null };
   };
   for (let i = 1; i < recs.length; i++) {
     const a = recs[i - 1], b = recs[i];
@@ -230,6 +253,7 @@ function buildTimeline(recs: Msg[], step: number): (number | null)[][] {
     if (k !== kmIdx) { flush(); kmIdx = k; kmStart = tMoving; }
     bin.t += dt; bin.d += dd; tMoving += dt;
     add(bin.hr, b[3], dt); add(bin.pw, b[7], dt); add(bin.cad, b[4], dt); add(bin.tmp, b[13], dt);
+    if (b[ST_NOW] != null) bin.st = b[ST_NOW];
     if (bin.t >= step) flush();
   }
   flush();

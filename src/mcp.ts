@@ -140,11 +140,12 @@ function buildServer(env: Env): McpServer {
     server.registerTool(
     "get_activity_splits",
     {
-      description: "Per-km splits and watch laps for one activity, decoded from its original .FIT file: distance, time, pace (s/km), HR, power, cadence, ascent, temperature. Set timeline=true for samples inside each km.",
+      description: "Per-km splits and watch laps for one activity, decoded from its original .FIT file: distance, time, pace (s/km), HR, power, cadence, ascent, temperature, Garmin stamina. Set timeline=true for samples inside each km.",
       inputSchema: {
         activityId: z.union([z.number().int(), z.string().regex(/^\d+$/)]),
         timeline: z.preprocess((v) => (v === "true" ? true : v === "false" ? false : v), z.boolean()).default(false).describe("Also return samples every `step` seconds of moving time, tagged by km, for charts inside each km"),
         step: z.coerce.number().int().min(5).max(60).default(10).describe("Timeline sample length in seconds"),
+        probe: z.preprocess((v) => (v === "true" ? true : v === "false" ? false : v), z.boolean()).default(false).describe("Debug: per-field stats of every record field number"),
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
@@ -152,7 +153,7 @@ function buildServer(env: Env): McpServer {
     (async (a: any) => {
       try {
         const file = await garminGetBytes(env, `/download-service/files/activity/${a.activityId}`);
-        return result({ activityId: String(a.activityId), ...runSplits(await extractFit(file), { timeline: a.timeline, step: a.step }) });
+        return result({ activityId: String(a.activityId), ...runSplits(await extractFit(file), { timeline: a.timeline, step: a.step, probe: a.probe }) });
       } catch (err) {
         return failure(err);
       }
