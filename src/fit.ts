@@ -135,6 +135,7 @@ const altOf = (m: Msg) => (m[78] != null ? m[78] / 5 - 500 : m[2] != null ? m[2]
 /** Laps as recorded by the watch, plus per-km splits computed from every record. */
 // Garmin stamina in record messages (undocumented, verified against activity summaries): 138 = available stamina (%), 137 = potential stamina (%).
 const ST_NOW = 138, ST_POT = 137;
+const INTENSITY: Record<number, string> = { 0: "active", 1: "rest", 2: "warmup", 3: "cooldown", 4: "recovery", 5: "interval", 6: "other" };
 
 /** Per-field stats over record messages, to verify undocumented fields such as stamina. */
 function probeRecords(recs: Msg[]) {
@@ -164,6 +165,9 @@ export function runSplits(fit: Uint8Array, opts: { timeline?: boolean; step?: nu
       ascent: l[21] ?? null,
       temp: l[50] ?? null,
       start: l[2] != null ? new Date(FIT_EPOCH_MS + l[2] * 1000).toISOString() : null,
+      // Workout structure: lap intensity (FIT field 23) and the workout step it belongs to (field 71).
+      intensity: l[23] != null ? (INTENSITY[l[23]] ?? String(l[23])) : null,
+      stepIndex: l[71] ?? null,
     };
   });
 
@@ -227,7 +231,7 @@ export function runSplits(fit: Uint8Array, opts: { timeline?: boolean; step?: nu
     laps: lapOut,
     kmSplits: km,
     temperature: temps.length ? { min: Math.min(...temps), max: Math.max(...temps), avg: r1(temps.reduce((x, y) => x + y, 0) / temps.length) } : null,
-    note: "paceS is seconds per km. kmSplits come from every record (km marks by distance); laps are the watch's own laps. timeline rows are [km, tInKm s, paceS, hr, power, cadence spm, temp, stamina %], one per step seconds of moving time. staminaStart/End are Garmin stamina (%) at the start/end of each km.",
+    note: "paceS is seconds per km. kmSplits come from every record (km marks by distance); laps are the watch's own laps (intensity = warmup/active/rest/cooldown, stepIndex = workout step). timeline rows are [km, tInKm s, paceS, hr, power, cadence spm, temp, stamina %], one per step seconds of moving time. staminaStart/End are Garmin stamina (%) at the start/end of each km.",
   };
 }
 
