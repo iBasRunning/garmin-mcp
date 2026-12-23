@@ -164,13 +164,16 @@ function buildServer(env: Env): McpServer {
   server.registerTool(
     "send_line",
     {
-      description: "Post a plain-text message into the LINE group the coach bot was invited to (morning readiness, post-run review, weekly summary). Counts against the LINE monthly quota per group member.",
-      inputSchema: { text: z.string().min(1).max(20000).describe("Message text (Thai OK). Long texts are split into up to 5 bubbles.") },
+      description: "Post a plain-text message into every LINE group the coach bot has joined, or only the ones given in `groups` (morning readiness, post-run review, weekly summary). Counts against the LINE monthly quota per member of each group. Reports each group's outcome: if one failed, resend to that group only.",
+      inputSchema: {
+        text: z.string().min(1).max(20000).describe("Message text (Thai OK). Long texts are split into up to 5 bubbles."),
+        groups: z.array(z.number().int().min(1)).min(1).optional().describe("Group numbers from line_status, e.g. [1]. Omit to send to all groups."),
+      },
       annotations: { readOnlyHint: false, openWorldHint: true },
     },
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (async (a: any) => {
-      try { return result(await sendLine(env, a.text)); }
+      try { return result(await sendLine(env, a.text, a.groups)); }
       catch (err) { return err instanceof LineError ? { content: [{ type: "text" as const, text: err.message }], isError: true } : failure(err); }
     }) as never,
   );
@@ -178,7 +181,7 @@ function buildServer(env: Env): McpServer {
   server.registerTool(
     "line_status",
     {
-      description: "LINE bot status: joined group(s), group member count, monthly message quota and how much is used.",
+      description: "LINE bot status: joined groups (number, name, member count), monthly message quota and how much is used.",
       inputSchema: {},
       annotations: { readOnlyHint: true, openWorldHint: true },
     },

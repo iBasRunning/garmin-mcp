@@ -1,4 +1,4 @@
-// LINE Messaging API: lets the coach post summaries into the LINE group the bot was invited to.
+// LINE Messaging API: lets the coach post summaries into the LINE group(s) the bot was invited to.
 // Secrets: LINE_CHANNEL_SECRET (verifies webhook signatures) and LINE_CHANNEL_TOKEN (sends messages).
 // The webhook only records which group(s) invited the bot; it never replies, so it costs no quota.
 import type { Env } from "./env";
@@ -53,24 +53,53 @@ async function call(env: Env, path: string, init?: RequestInit): Promise<unknown
   return text ? JSON.parse(text) : {};
 }
 
-/** Sends plain text to the group the bot joined (the only allowed destinations). */
-export async function sendLine(env: Env, text: string, groupId?: string) {
+const shortId = (id: string) => `${id.slice(0, 5)}…`;
+
+/** Group name for display; null if LINE won't say (multi-person rooms have no name). */
+async function groupName(env: Env, id: string): Promise<string | null> {
+  if (!id.startsWith("C")) return null;
+  try { return ((await call(env, `/group/${id}/summary`)) as { groupName?: string }).groupName ?? null; } catch { return null; }
+}
+
+async function memberCount(env: Env, id: string): Promise<number | null> {
+  try { return ((await call(env, `/${id.startsWith("C") ? "group" : "room"}/${id}/members/count`)) as { count?: number }).count ?? null; } catch { return null; }
+}
+
+/**
+ * Sends plain text to groups the bot joined (the only allowed destinations).
+ * `only` picks groups by their number in line_status (1 = joined first); omitted = every group.
+ * One group failing doesn't stop the others: each group's outcome is reported separately.
+ */
+export async function sendLine(env: Env, text: string, only?: number[]) {
   const groups = await lineGroups(env);
   if (!groups.length) throw new LineError("The bot has not joined any group yet. Invite it to the LINE group first.");
-  const to = groupId ?? groups[groups.length - 1].id;
-  if (!groups.some((g) => g.id === to)) throw new LineError("That group is not one the bot has joined.");
+  const numbers = only ? [...new Set(only)] : groups.map((_, i) => i + 1);
+  const bad = numbers.filter((n) => !groups[n - 1]);
+  if (!numbers.length || bad.length) throw new LineError(`No such group: ${bad.join(", ") || "(none given)"}. The bot is in ${groups.length} group(s); see line_status. Nothing was sent.`);
   const chunks: string[] = [];
   for (let i = 0; i < text.length && chunks.length < 5; i += 4900) chunks.push(text.slice(i, i + 4900));
-  await call(env, "/message/push", { method: "POST", body: JSON.stringify({ to, messages: chunks.map((t) => ({ type: "text", text: t })) }) });
-  return { sent: true, to: `${to.slice(0, 5)}…`, parts: chunks.length };
+  const messages = chunks.map((t) => ({ type: "text", text: t }));
+  const results = await Promise.all(numbers.map(async (n) => {
+    const { id } = groups[n - 1];
+    try {
+      await call(env, "/message/push", { method: "POST", body: JSON.stringify({ to: id, messages }) });
+      return { group: n, id: shortId(id), sent: true };
+    } catch (err) {
+      return { group: n, id: shortId(id), sent: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }));
+  return { sent: results.every((r) => r.sent), parts: chunks.length, results };
 }
 
 export async function lineStatus(env: Env) {
   const groups = await lineGroups(env);
-  const [quota, used] = await Promise.all([call(env, "/message/quota"), call(env, "/message/quota/consumption")]);
-  let members: number | null = null;
-  if (groups.length) {
-    try { members = ((await call(env, `/group/${groups[groups.length - 1].id}/members/count`)) as { count?: number }).count ?? null; } catch { members = null; }
-  }
-  return { groups: groups.map((g) => ({ id: `${g.id.slice(0, 5)}…`, since: g.since })), members, quota, used };
+  const [quota, used, list] = await Promise.all([
+    call(env, "/message/quota"),
+    call(env, "/message/quota/consumption"),
+    Promise.all(groups.map(async (g, i) => {
+      const [name, members] = await Promise.all([groupName(env, g.id), memberCount(env, g.id)]);
+      return { group: i + 1, name, members, id: shortId(g.id), since: g.since };
+    })),
+  ]);
+  return { groups: list, quota, used };
 }
