@@ -10,6 +10,9 @@ export interface Env {
   GARMIN_API_KEY: string;
   GITHUB_CLIENT_ID: string;
   GITHUB_CLIENT_SECRET: string;
+  /** LINE Messaging API (optional): channel secret verifies webhooks, token sends messages. */
+  LINE_CHANNEL_SECRET?: string;
+  LINE_CHANNEL_TOKEN?: string;
 }
 
 /** What the OAuth provider stores in each grant and hands to the MCP handler. */

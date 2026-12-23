@@ -5,6 +5,7 @@ import type { Env, Props } from "./env";
 import { allowedLogin } from "./env";
 import { garminGet, garminGetBytes, GarminError, type Query } from "./garmin";
 import { extractFit, runSplits } from "./fit";
+import { LineError, lineStatus, sendLine } from "./line";
 import { chunkRange, daySpan, MAX_CHUNK_DAYS, MAX_RANGE_DAYS, mergeChunks } from "./ranges";
 
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use YYYY-MM-DD");
@@ -157,6 +158,33 @@ function buildServer(env: Env): McpServer {
       } catch (err) {
         return failure(err);
       }
+    }) as never,
+  );
+
+  server.registerTool(
+    "send_line",
+    {
+      description: "Post a plain-text message into the LINE group the coach bot was invited to (morning readiness, post-run review, weekly summary). Counts against the LINE monthly quota per group member.",
+      inputSchema: { text: z.string().min(1).max(20000).describe("Message text (Thai OK). Long texts are split into up to 5 bubbles.") },
+      annotations: { readOnlyHint: false, openWorldHint: true },
+    },
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (async (a: any) => {
+      try { return result(await sendLine(env, a.text)); }
+      catch (err) { return err instanceof LineError ? { content: [{ type: "text" as const, text: err.message }], isError: true } : failure(err); }
+    }) as never,
+  );
+
+  server.registerTool(
+    "line_status",
+    {
+      description: "LINE bot status: joined group(s), group member count, monthly message quota and how much is used.",
+      inputSchema: {},
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    (async () => {
+      try { return result(await lineStatus(env)); }
+      catch (err) { return err instanceof LineError ? { content: [{ type: "text" as const, text: err.message }], isError: true } : failure(err); }
     }) as never,
   );
 

@@ -3,6 +3,7 @@ import { authHandler } from "./auth";
 import type { Env } from "./env";
 import { publicOrigin } from "./env";
 import { mcpHandler } from "./mcp";
+import { handleLineWebhook } from "./line";
 
 // The provider advertises the Worker's own address in its OAuth metadata. That address is the one
 // the request came in on (or PUBLIC_URL, if set), so one provider is built per address and reused.
@@ -34,6 +35,7 @@ function getProvider(origin: string): OAuthProvider<Env> {
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    if (new URL(request.url).pathname === "/line/webhook") return handleLineWebhook(request, env);
     return getProvider(publicOrigin(request, env)).fetch(request, env, ctx);
   },
 } satisfies ExportedHandler<Env>;
