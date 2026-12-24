@@ -8,6 +8,8 @@ export interface Env {
   /** Optional. Only needed to pin one address when the Worker answers on several. */
   PUBLIC_URL?: string;
   GARMIN_API_KEY: string;
+  /** Optional second Garmin account (tools take account: 2). */
+  GARMIN_API_KEY_2?: string;
   GITHUB_CLIENT_ID: string;
   GITHUB_CLIENT_SECRET: string;
   /** LINE Messaging API (optional): channel secret verifies webhooks, token sends messages. */

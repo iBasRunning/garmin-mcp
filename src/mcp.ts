@@ -3,7 +3,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { z } from "zod";
 import type { Env, Props } from "./env";
 import { allowedLogin } from "./env";
-import { garminGet, garminGetBytes, GarminError, type Query } from "./garmin";
+import { envFor, garminGet, garminGetBytes, GarminError, type Query } from "./garmin";
 import { extractFit, runSplits } from "./fit";
 import { LineError, lineStatus, sendLine } from "./line";
 import { chunkRange, daySpan, MAX_CHUNK_DAYS, MAX_RANGE_DAYS, mergeChunks } from "./ranges";
@@ -14,6 +14,7 @@ const range = {
   endDate: date.describe("Last day, inclusive (YYYY-MM-DD)"),
 };
 const day = { date: date.describe("Calendar day (YYYY-MM-DD)") };
+const account = z.coerce.number().int().min(1).max(2).optional().describe("Which Garmin account: 1 (default) = GARMIN_API_KEY, 2 = GARMIN_API_KEY_2");
 
 const MAX_CHARS = 200_000;
 
@@ -55,13 +56,14 @@ function buildServer(env: Env): McpServer {
   ) => {
     server.registerTool(
       name,
-      { description, inputSchema, annotations: { readOnlyHint: true, openWorldHint: true } },
+      { description, inputSchema: { ...inputSchema, account }, annotations: { readOnlyHint: true, openWorldHint: true } },
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (async (args: any) => {
         try {
+          const env1 = envFor(env, args.account);
           if (inputSchema !== (range as unknown)) {
             const [path, query] = call(args);
-            return result(await garminGet(env, path, query));
+            return result(await garminGet(env1, path, query));
           }
           // Date-range tool: Garmin allows at most 28 days per request, so split longer ranges.
           const span = daySpan(args.startDate, args.endDate);
@@ -70,7 +72,7 @@ function buildServer(env: Env): McpServer {
           const parts: unknown[] = [];
           for (const [startDate, endDate] of chunkRange(args.startDate, args.endDate, MAX_CHUNK_DAYS)) {
             const [path, query] = call({ ...args, startDate, endDate });
-            parts.push(await garminGet(env, path, query));
+            parts.push(await garminGet(env1, path, query));
           }
           return result(mergeChunks(parts));
         } catch (err) {
@@ -147,13 +149,14 @@ function buildServer(env: Env): McpServer {
         timeline: z.preprocess((v) => (v === "true" ? true : v === "false" ? false : v), z.boolean()).default(false).describe("Also return samples every `step` seconds of moving time, tagged by km, for charts inside each km"),
         step: z.coerce.number().int().min(5).max(60).default(10).describe("Timeline sample length in seconds"),
         probe: z.preprocess((v) => (v === "true" ? true : v === "false" ? false : v), z.boolean()).default(false).describe("Debug: per-field stats of every record field number"),
+        account,
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (async (a: any) => {
       try {
-        const file = await garminGetBytes(env, `/download-service/files/activity/${a.activityId}`);
+        const file = await garminGetBytes(envFor(env, a.account), `/download-service/files/activity/${a.activityId}`);
         return result({ activityId: String(a.activityId), ...runSplits(await extractFit(file), { timeline: a.timeline, step: a.step, probe: a.probe }) });
       } catch (err) {
         return failure(err);

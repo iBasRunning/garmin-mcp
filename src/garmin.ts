@@ -5,6 +5,14 @@ import type { Env } from "./env";
 const BASE_URL = "https://personal.connectapi.garmin.com";
 const TOKEN_PATH = "/personalapitoken-service/personal-api/personal-api-key/token";
 const TOKEN_CACHE_KEY = "garmin:bearer";
+
+/** Env whose GARMIN_API_KEY is the key for `account` (1 = GARMIN_API_KEY, 2 = GARMIN_API_KEY_2). */
+export function envFor(env: Env, account?: number): Env {
+  if (!account || account === 1) return env;
+  const key = (env as unknown as Record<string, string | undefined>)[`GARMIN_API_KEY_${account}`];
+  if (!key) throw new GarminError(400, `GARMIN_API_KEY_${account} secret is not set`);
+  return { ...env, GARMIN_API_KEY: key };
+}
 const REFRESH_WINDOW_S = 60 * 60; // refresh when less than an hour is left, like Garmin's client
 
 export class GarminError extends Error {
@@ -34,7 +42,7 @@ async function bearerToken(env: Env, forceRefresh = false): Promise<string> {
   const now = Date.now() / 1000;
 
   if (!forceRefresh) {
-    const cached = await env.OAUTH_KV.get<{ token: string; exp: number; fp: string }>(TOKEN_CACHE_KEY, "json");
+    const cached = await env.OAUTH_KV.get<{ token: string; exp: number; fp: string }>(`${TOKEN_CACHE_KEY}:${fingerprint.slice(0, 12)}`, "json");
     if (cached && cached.fp === fingerprint && cached.exp - now > REFRESH_WINDOW_S) return cached.token;
   }
 
@@ -48,7 +56,7 @@ async function bearerToken(env: Env, forceRefresh = false): Promise<string> {
   const token = (await res.text()).trim();
   const exp = jwtExpiry(token);
   const ttl = Math.max(60, Math.floor(exp - now));
-  await env.OAUTH_KV.put(TOKEN_CACHE_KEY, JSON.stringify({ token, exp, fp: fingerprint }), { expirationTtl: ttl });
+  await env.OAUTH_KV.put(`${TOKEN_CACHE_KEY}:${fingerprint.slice(0, 12)}`, JSON.stringify({ token, exp, fp: fingerprint }), { expirationTtl: ttl });
   return token;
 }
 
