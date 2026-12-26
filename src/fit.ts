@@ -137,10 +137,21 @@ const altOf = (m: Msg) => (m[78] != null ? m[78] / 5 - 500 : m[2] != null ? m[2]
 const ST_NOW = 138, ST_POT = 137;
 // Running dynamics (HRM 600 / HRM-Pro / RD pod). Record fields: 39 vertical oscillation (mm×10), 41 ground contact time (ms×10),
 // 83 vertical ratio (%×100), 84 GCT balance (% left ×100), 85 step length (mm×10). Lap averages: 77, 79, 118, 119, 120.
-const RD = { vo: 39, gct: 41, vr: 83, bal: 84, step: 85 } as const;
-const RD_LAP = { vo: 77, gct: 79, vr: 118, bal: 119, step: 120 } as const;
+// Also verified against Garmin Connect charts: 146 step speed loss (cm/s×100), 147 step speed loss % (×100), 90 performance condition.
+const RD = { vo: 39, gct: 41, vr: 83, bal: 84, step: 85, ssl: 146, sslp: 147, pc: 90 } as const;
+const RD_LAP = { vo: 77, gct: 79, vr: 118, bal: 119, step: 120 } as const; // no verified lap fields for ssl/pc: averaged from records
 type RdAcc = Record<keyof typeof RD, number[]>;
-const rdNew = (): RdAcc => ({ vo: [0, 0], gct: [0, 0], vr: [0, 0], bal: [0, 0], step: [0, 0] });
+const rdNew = (): RdAcc => ({ vo: [0, 0], gct: [0, 0], vr: [0, 0], bal: [0, 0], step: [0, 0], ssl: [0, 0], sslp: [0, 0], pc: [0, 0] });
+function rdExtra(get: (k: keyof typeof RD) => number | null) {
+  const s = get("ssl"), p = get("sslp"), pc = get("pc");
+  return {
+    ssl: s != null ? r1(s / 100) : null,                       // cm/s
+    sslPct: p != null ? r2(p / 100) : null,                    // %
+    perfCond: pc != null ? Math.round(pc) : null,              // about % of VO2max, 0 = normal
+  };
+}
+// Performance condition can be 0 or negative; the other fields use 0 for "no reading".
+const rdValid = (k: string, v: number | undefined): v is number => v != null && (k === "pc" || v > 0);
 function rdOut(get: (k: keyof typeof RD) => number | null) {
   const vo = get("vo"), gct = get("gct"), vr = get("vr"), bal = get("bal"), st = get("step");
   if (vo == null && gct == null && vr == null && bal == null) return { gct: null, gctBal: null, vo: null, vr: null, strideCm: st != null ? r1(st / 100) : null };
@@ -168,6 +179,14 @@ function probeRecords(recs: Msg[]) {
 export function runSplits(fit: Uint8Array, opts: { timeline?: boolean; step?: number; probe?: boolean } = {}) {
   const { laps, records } = decodeFit(fit);
 
+  const lapAvg = (i: number) => {
+    const from = laps[i][2], to = laps[i + 1]?.[2] ?? Infinity;
+    const inLap = from == null ? [] : records.filter((r) => r[253] >= from && r[253] < to);
+    return (k: keyof typeof RD) => {
+      const v = inLap.map((r) => r[RD[k]]).filter((x) => rdValid(k, x));
+      return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
+    };
+  };
   const lapOut = laps.map((l, i) => {
     const dist = (l[9] ?? 0) / 100, t = (l[8] ?? l[7] ?? 0) / 1000;
     const sp = l[110] ?? l[13];
@@ -185,7 +204,8 @@ export function runSplits(fit: Uint8Array, opts: { timeline?: boolean; step?: nu
       // Workout structure: lap intensity (FIT field 23) and the workout step it belongs to (field 71).
       intensity: l[23] != null ? (INTENSITY[l[23]] ?? String(l[23])) : null,
       stepIndex: l[71] ?? null,
-      ...rdOut((k) => l[RD_LAP[k]] ?? null),
+      ...rdOut((k) => l[RD_LAP[k as keyof typeof RD_LAP]] ?? null),
+      ...rdExtra(lapAvg(i)),
     };
   });
 
@@ -206,9 +226,10 @@ export function runSplits(fit: Uint8Array, opts: { timeline?: boolean; step?: nu
       cadence: cad != null ? Math.round(cad * 2) : null, temp: tmp != null ? r1(tmp) : null, ascent: Math.round(seg.up),
       staminaStart: seg.st0, staminaEnd: seg.st1, potentialEnd: seg.pot1,
       ...rdOut((k) => avg(seg.rd[k])),
+      ...rdExtra((k) => avg(seg.rd[k])),
     });
   };
-  const addRd = (acc: RdAcc, r: Msg, w: number) => { for (const k in RD) { const v = r[RD[k as keyof typeof RD]]; if (v != null && v > 0) add(acc[k as keyof typeof RD], v, w); } };
+  const addRd = (acc: RdAcc, r: Msg, w: number) => { for (const k in RD) { const v = r[RD[k as keyof typeof RD]]; if (rdValid(k, v)) add(acc[k as keyof typeof RD], v, w); } };
   for (let i = 1; i < recs.length; i++) {
     const a = recs[i - 1], b = recs[i];
     const dt = b[253] - a[253];
@@ -251,7 +272,7 @@ export function runSplits(fit: Uint8Array, opts: { timeline?: boolean; step?: nu
     laps: lapOut,
     kmSplits: km,
     temperature: temps.length ? { min: Math.min(...temps), max: Math.max(...temps), avg: r1(temps.reduce((x, y) => x + y, 0) / temps.length) } : null,
-    note: "paceS is seconds per km. kmSplits come from every record (km marks by distance); laps are the watch's own laps (intensity = warmup/active/rest/cooldown, stepIndex = workout step). timeline rows are [km, tInKm s, paceS, hr, power, cadence spm, temp, stamina %], one per step seconds of moving time. staminaStart/End are Garmin stamina (%) at the start/end of each km. Running dynamics (laps and kmSplits, needs HRM 600/HRM-Pro/RD pod, else null): gct = ground contact time ms, gctBal = % on left foot (50 = even), vo = vertical oscillation cm, vr = vertical ratio %, strideCm = stride length cm.",
+    note: "paceS is seconds per km. kmSplits come from every record (km marks by distance); laps are the watch's own laps (intensity = warmup/active/rest/cooldown, stepIndex = workout step). timeline rows are [km, tInKm s, paceS, hr, power, cadence spm, temp, stamina %], one per step seconds of moving time. staminaStart/End are Garmin stamina (%) at the start/end of each km. Running dynamics (laps and kmSplits, needs HRM 600/HRM-Pro/RD pod, else null): gct = ground contact time ms, gctBal = % on left foot (50 = even), vo = vertical oscillation cm, vr = vertical ratio %, strideCm = stride length cm, ssl = step speed loss cm/s, sslPct = step speed loss % of speed (lower is better), perfCond = average performance condition (0 = normal, about % of VO2max; null in the first ~6 min).",
   };
 }
 
